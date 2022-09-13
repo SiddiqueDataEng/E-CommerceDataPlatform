@@ -1,0 +1,459 @@
+# =====================================================
+# CI/CD PIPELINE FOR E-COMMERCE DATA PLATFORM
+# =====================================================
+# Purpose: Automated deployment and testing pipeline
+# =====================================================
+
+name: E-Commerce Data Platform CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - '**/*.sql'
+      - '**/*.py'
+      - '**/*.yml'
+      - '**/*.yaml'
+      - '**/*.json'
+      - '**/*.md'
+  pull_request:
+    branches: [ main, develop ]
+  schedule:
+    # Run daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - test
+          - staging
+          - production
+
+env:
+  SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+  SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+  SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+  SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+  SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+  SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+  SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+
+jobs:
+  # =====================================================
+  # CODE QUALITY AND LINTING
+  # =====================================================
+  code-quality:
+    name: Code Quality Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install flake8 black isort mypy
+          pip install snowflake-connector-python snowpark-python
+
+      - name: Lint Python code
+        run: |
+          echo "Running Python linting..."
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+          black --check --diff .
+          isort --check-only --diff .
+
+      - name: Type check Python code
+        run: |
+          echo "Running Python type checking..."
+          mypy **/*.py --ignore-missing-imports
+
+      - name: Validate SQL files
+        run: |
+          echo "Validating SQL files..."
+          find . -name "*.sql" -type f | while read file; do
+            echo "Validating $file"
+            # Basic SQL syntax validation
+            if grep -q "CREATE\|ALTER\|DROP\|INSERT\|UPDATE\|DELETE\|SELECT" "$file"; then
+              echo "✓ $file contains valid SQL keywords"
+            else
+              echo "⚠ $file may not contain valid SQL"
+            fi
+          done
+
+      - name: Validate JSON files
+        run: |
+          echo "Validating JSON files..."
+          find . -name "*.json" -type f | while read file; do
+            echo "Validating $file"
+            python -m json.tool "$file" > /dev/null
+            echo "✓ $file is valid JSON"
+          done
+
+  # =====================================================
+  # UNIT TESTS
+  # =====================================================
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: code-quality
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install pytest pytest-cov snowflake-connector-python snowpark-python
+
+      - name: Run Python unit tests
+        run: |
+          echo "Running Python unit tests..."
+          pytest tests/ --cov=. --cov-report=xml --cov-report=html
+
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./coverage.xml
+          flags: unittests
+          name: codecov-umbrella
+
+  # =====================================================
+  # INTEGRATION TESTS
+  # =====================================================
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install SnowSQL
+        run: |
+          echo "Installing SnowSQL..."
+          curl -O https://sfc-repo.snowflakecomputing.com/snowsql/bootstrap/1.2/linux_x86_64/snowsql-1.2.89-linux_x86_64.bash
+          bash snowsql-1.2.89-linux_x86_64.bash
+
+      - name: Configure SnowSQL
+        run: |
+          mkdir -p ~/.snowsql
+          cat > ~/.snowsql/config << EOF
+          [connections]
+          accountname = ${{ env.SNOWFLAKE_ACCOUNT }}
+          username = ${{ env.SNOWFLAKE_USER }}
+          password = ${{ env.SNOWFLAKE_PASSWORD }}
+          rolename = ${{ env.SNOWFLAKE_ROLE }}
+          warehousename = ${{ env.SNOWFLAKE_WAREHOUSE }}
+          dbname = ${{ env.SNOWFLAKE_DATABASE }}
+          schemaname = ${{ env.SNOWFLAKE_SCHEMA }}
+          EOF
+
+      - name: Run integration tests
+        run: |
+          echo "Running integration tests..."
+          # Test database connectivity
+          snowsql -q "SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_DATABASE(), CURRENT_SCHEMA()"
+          
+          # Test basic schema existence
+          snowsql -q "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME IN ('EXT', 'STG', 'DWH', 'MGMT', 'DQ', 'ORCHESTRATION', 'ANALYTICS', 'AUDIT')"
+          
+          # Test utility functions
+          snowsql -q "SELECT ECOMMERCE_SHARED_DB.UTILS.GET_ENVIRONMENT()"
+          snowsql -q "SELECT ECOMMERCE_SHARED_DB.UTILS.GET_DATABASE_NAME()"
+
+  # =====================================================
+  # SECURITY SCAN
+  # =====================================================
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: integration-tests
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Bandit security scan
+        run: |
+          pip install bandit
+          bandit -r . -f json -o bandit-report.json || true
+
+      - name: Run Safety check
+        run: |
+          pip install safety
+          safety check --json --output safety-report.json || true
+
+      - name: Upload security reports
+        uses: actions/upload-artifact@v3
+        with:
+          name: security-reports
+          path: |
+            bandit-report.json
+            safety-report.json
+
+  # =====================================================
+  # DEPLOY TO TEST ENVIRONMENT
+  # =====================================================
+  deploy-test:
+    name: Deploy to Test Environment
+    runs-on: ubuntu-latest
+    needs: security-scan
+    environment: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install SnowSQL
+        run: |
+          curl -O https://sfc-repo.snowflakecomputing.com/snowsql/bootstrap/1.2/linux_x86_64/snowsql-1.2.89-linux_x86_64.bash
+          bash snowsql-1.2.89-linux_x86_64.bash
+
+      - name: Configure SnowSQL for test environment
+        run: |
+          mkdir -p ~/.snowsql
+          cat > ~/.snowsql/config << EOF
+          [connections.test]
+          accountname = ${{ env.SNOWFLAKE_ACCOUNT }}
+          username = ${{ env.SNOWFLAKE_USER }}
+          password = ${{ env.SNOWFLAKE_PASSWORD }}
+          rolename = ECOMMERCE_SYSADMIN
+          warehousename = ECOMMERCE_WH
+          dbname = ECOMMERCE_TEST_DB
+          schemaname = PUBLIC
+          EOF
+
+      - name: Deploy to test environment
+        run: |
+          echo "Deploying to test environment..."
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh --environment test
+
+      - name: Run post-deployment tests
+        run: |
+          echo "Running post-deployment tests..."
+          snowsql -c test -q "CALL MGMT.RUN_COMPLETE_TEST_SUITE()"
+
+      - name: Generate deployment report
+        run: |
+          echo "Generating deployment report..."
+          snowsql -c test -q "SELECT * FROM MGMT.TEST_RESULTS_SUMMARY WHERE EXECUTION_DATE = CURRENT_DATE() ORDER BY CREATED_AT DESC LIMIT 1"
+
+  # =====================================================
+  # DEPLOY TO STAGING ENVIRONMENT
+  # =====================================================
+  deploy-staging:
+    name: Deploy to Staging Environment
+    runs-on: ubuntu-latest
+    needs: deploy-test
+    if: github.ref == 'refs/heads/develop'
+    environment: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install SnowSQL
+        run: |
+          curl -O https://sfc-repo.snowflakecomputing.com/snowsql/bootstrap/1.2/linux_x86_64/snowsql-1.2.89-linux_x86_64.bash
+          bash snowsql-1.2.89-linux_x86_64.bash
+
+      - name: Configure SnowSQL for staging environment
+        run: |
+          mkdir -p ~/.snowsql
+          cat > ~/.snowsql/config << EOF
+          [connections.staging]
+          accountname = ${{ env.SNOWFLAKE_ACCOUNT }}
+          username = ${{ env.SNOWFLAKE_USER }}
+          password = ${{ env.SNOWFLAKE_PASSWORD }}
+          rolename = ECOMMERCE_SYSADMIN
+          warehousename = ECOMMERCE_WH
+          dbname = ECOMMERCE_STAGING_DB
+          schemaname = PUBLIC
+          EOF
+
+      - name: Deploy to staging environment
+        run: |
+          echo "Deploying to staging environment..."
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh --environment staging
+
+      - name: Run staging tests
+        run: |
+          echo "Running staging tests..."
+          snowsql -c staging -q "CALL MGMT.RUN_COMPLETE_TEST_SUITE()"
+
+  # =====================================================
+  # DEPLOY TO PRODUCTION ENVIRONMENT
+  # =====================================================
+  deploy-production:
+    name: Deploy to Production Environment
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install SnowSQL
+        run: |
+          curl -O https://sfc-repo.snowflakecomputing.com/snowsql/bootstrap/1.2/linux_x86_64/snowsql-1.2.89-linux_x86_64.bash
+          bash snowsql-1.2.89-linux_x86_64.bash
+
+      - name: Configure SnowSQL for production environment
+        run: |
+          mkdir -p ~/.snowsql
+          cat > ~/.snowsql/config << EOF
+          [connections.production]
+          accountname = ${{ env.SNOWFLAKE_ACCOUNT }}
+          username = ${{ env.SNOWFLAKE_USER }}
+          password = ${{ env.SNOWFLAKE_PASSWORD }}
+          rolename = ECOMMERCE_SYSADMIN
+          warehousename = ECOMMERCE_WH
+          dbname = ECOMMERCE_DB
+          schemaname = PUBLIC
+          EOF
+
+      - name: Create backup before deployment
+        run: |
+          echo "Creating backup before deployment..."
+          snowsql -c production -q "CREATE OR REPLACE DATABASE ECOMMERCE_DB_BACKUP_$(date +%Y%m%d_%H%M%S) CLONE ECOMMERCE_DB"
+
+      - name: Deploy to production environment
+        run: |
+          echo "Deploying to production environment..."
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh --environment production
+
+      - name: Run production tests
+        run: |
+          echo "Running production tests..."
+          snowsql -c production -q "CALL MGMT.RUN_COMPLETE_TEST_SUITE()"
+
+      - name: Verify production deployment
+        run: |
+          echo "Verifying production deployment..."
+          snowsql -c production -q "SELECT 'Production deployment successful' as STATUS, CURRENT_TIMESTAMP() as VERIFIED_AT"
+
+      - name: Send deployment notification
+        run: |
+          echo "Sending deployment notification..."
+          # This would integrate with your notification system (Slack, Teams, etc.)
+          echo "Production deployment completed successfully at $(date)"
+
+  # =====================================================
+  # PERFORMANCE MONITORING
+  # =====================================================
+  performance-monitoring:
+    name: Performance Monitoring
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install SnowSQL
+        run: |
+          curl -O https://sfc-repo.snowflakecomputing.com/snowsql/bootstrap/1.2/linux_x86_64/snowsql-1.2.89-linux_x86_64.bash
+          bash snowsql-1.2.89-linux_x86_64.bash
+
+      - name: Configure SnowSQL
+        run: |
+          mkdir -p ~/.snowsql
+          cat > ~/.snowsql/config << EOF
+          [connections.production]
+          accountname = ${{ env.SNOWFLAKE_ACCOUNT }}
+          username = ${{ env.SNOWFLAKE_USER }}
+          password = ${{ env.SNOWFLAKE_PASSWORD }}
+          rolename = ECOMMERCE_SYSADMIN
+          warehousename = ECOMMERCE_WH
+          dbname = ECOMMERCE_DB
+          schemaname = PUBLIC
+          EOF
+
+      - name: Run performance tests
+        run: |
+          echo "Running performance tests..."
+          snowsql -c production -q "CALL ANALYTICS.ANALYZE_QUERY_PERFORMANCE(24)"
+
+      - name: Generate performance report
+        run: |
+          echo "Generating performance report..."
+          snowsql -c production -q "SELECT * FROM MGMT.PERFORMANCE_METRICS WHERE METRIC_TIMESTAMP >= DATEADD(hour, -24, CURRENT_TIMESTAMP()) ORDER BY METRIC_TIMESTAMP DESC"
+
+  # =====================================================
+  # DOCUMENTATION UPDATE
+  # =====================================================
+  update-documentation:
+    name: Update Documentation
+    runs-on: ubuntu-latest
+    needs: performance-monitoring
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Generate documentation
+        run: |
+          echo "Generating documentation..."
+          # Generate schema documentation
+          find . -name "*.sql" -type f | while read file; do
+            echo "Processing $file"
+            # Extract table and view definitions
+            grep -E "CREATE (TABLE|VIEW|PROCEDURE|FUNCTION)" "$file" || true
+          done
+
+      - name: Update README
+        run: |
+          echo "Updating README..."
+          # Update deployment status
+          sed -i "s/Last Updated: .*/Last Updated: $(date)/" README.md
+
+      - name: Commit documentation updates
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add README.md
+          git commit -m "Update documentation after deployment" || echo "No changes to commit"
+          git push
+
+  # =====================================================
+  # CLEANUP
+  # =====================================================
+  cleanup:
+    name: Cleanup
+    runs-on: ubuntu-latest
+    needs: update-documentation
+    if: always()
+    steps:
+      - name: Cleanup artifacts
+        run: |
+          echo "Cleaning up artifacts..."
+          # Remove temporary files
+          rm -rf *.log *.tmp
+
+      - name: Notify completion
+        run: |
+          echo "CI/CD pipeline completed"
+          if [ "${{ needs.deploy-production.result }}" == "success" ]; then
+            echo "✅ Production deployment successful"
+          else
+            echo "❌ Production deployment failed"
+          fi

@@ -1,0 +1,16 @@
+{
+    "account": "your-account-identifier",
+    "user": "your-username",
+    "password": "your-password",
+    "role": "ECOMMERCE_DATA_ENGINEER",
+    "warehouse": "ECOMMERCE_WH",
+    "database": "ECOMMERCE_DB",
+    "schema": "STG",
+    "region": "us-east-1",
+    "session_parameters": {
+        "TIMEZONE": "UTC",
+        "DATE_OUTPUT_FORMAT": "YYYY-MM-DD",
+        "TIMESTAMP_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3",
+        "TIMESTAMP_TZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZH:TZM"
+    }
+}
